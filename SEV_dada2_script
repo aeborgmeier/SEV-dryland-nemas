@@ -1,0 +1,326 @@
+#script for analyzing 18S amplicon sequence from SEV MRME plots, 2025
+
+
+save.image("07-2025_SEV_environment.RData")
+
+load("07-2025_SEV_environment.RData")
+
+remotes::install_github("mikemc/speedyseq")
+
+
+BiocManager::install("speedyseq")
+install.packages('speedyseq')
+
+#all packages called:
+library(Biostrings)
+library(car)
+library(dada2)
+library(DECIPHER)
+library(dplyr)
+library(ggplot2)
+library(ggpubr)
+library(ggsci)
+library(grid)
+library(gridExtra)
+library(knitr)
+library(magrittr)
+library(MASS)
+library(plyr)
+library(phyloseq)
+library(randomForest)
+library(reshape2)
+library(scales)
+library(seqinr)
+library(speedyseq)
+library(tidyverse)
+library(UpSetR)
+library(vegan)
+library(viridis)
+
+getwd()
+setwd('/Users/abigail/Documents/Projects/Sev_dryland_nemas/Seqs/unzipped_reads')
+getwd()
+
+#double check right files are there
+list.files()
+
+#group forward / reverse reads together into a list for each
+#create an object with the names listed - good for figures?
+#why are there !'s?
+fnFs <- sort(list.files(, pattern="_R1_001.fastq", full.names = TRUE))
+fnRs <- sort(list.files(, pattern="_R2_001.fastq", full.names = TRUE))
+sample.names <- sapply(strsplit(basename(fnFs), "_"), `[`, 1)
+sample.names
+
+#plot the quality scores
+#generally, a bases with Q-score less than 20 should be trimmed.
+#green line = mean quality score
+#orange = quartiles
+plotQualityProfile(fnFs[125:115])
+plotQualityProfile(fnRs[120:110])
+
+#create a folder in WD for trimmed
+filtFs <- file.path("filtered", paste0(sample.names, "_F_filt.fastq.gz"))
+filtRs <- file.path("filtered", paste0(sample.names, "_R_filt.fastq.gz"))
+names(filtFs) <- sample.names
+names(filtRs) <- sample.names
+
+#We’ll use standard filtering parameters: maxN=0 (DADA2 requires no Ns), truncQ=2, rm.phix=TRUE and maxEE=2. The maxEE parameter sets the maximum number of “expected errors” allowed in a read, which is a better filter than simply averaging quality scores.\
+out <- filterAndTrim(fnFs, filtFs, fnRs, filtRs, truncLen=c(240,160),
+                     maxN=0, maxEE=c(2,2), truncQ=2, rm.phix=TRUE,
+                     compress=TRUE, multithread=TRUE)
+out
+
+#How many reads did your sample lose?
+out2<-as.data.frame(out)
+out2$reads.lost<-out2$reads.in-out2$reads.out
+print(out2)
+max(out2$reads.lost)
+#16668
+out2$reads.percent<-out2$reads.lost/out2$reads.in
+print(out2)
+mean(out2$reads.percent)
+#0.23249
+sum(out2$reads.out)/sum(out2$reads.in)
+#0.773559
+
+#Here is where we learn the expected error rates in our sequence. It samples a subset of the bases.
+#will take a sec to run through
+errF <- learnErrors(filtFs, multithread=TRUE)
+errR <- learnErrors(filtRs, multithread=TRUE)
+
+#Now lets plot them
+plotErrors(errF, nominalQ=TRUE) 
+plotErrors(errR, nominalQ=TRUE)
+#expected error rate = red line, observed error rate = black line. 
+#error rates seem to be all over the place and I'm missing the middle row.
+
+#remove these errors.This also tells us how many unique sequences are in each 
+#sample (not merged yet)
+dadaFs <- dada(filtFs, err=errF, multithread=TRUE)
+dadaRs <- dada(filtRs, err=errR, multithread=TRUE)
+
+#merge reads. 
+mergers <- mergePairs(dadaFs, filtFs, dadaRs, filtRs, verbose=TRUE)
+head(mergers[[1]])
+
+#make table, look at the dimensions.
+seqtab <- makeSequenceTable(mergers)
+dim(seqtab)
+
+#How many reads are in your samples?
+rowSums(seqtab)
+#use this to see how many usable reads are in each sample
+
+#remove chimeras
+seqtab.nochim <- removeBimeraDenovo(seqtab, method="consensus", multithread=TRUE, verbose=TRUE)
+#Identified 48 bimeras out of 3564 input sequences.
+
+#how many chimeras were in our otu table?
+dim(seqtab)
+#[1]  119 3564
+dim(seqtab.nochim)
+#[1]  119 3516
+
+#What percent of abundance is lost by removing chimeras?
+sum(seqtab.nochim)/sum(seqtab)
+#[1] 0.9854701
+
+#Now we can look at the results from start to finish! Again, if you are losing the 
+#majority of sequences, revisit earlier steps and modify.
+getN <- function(x) sum(getUniques(x))
+track <- cbind(out, sapply(dadaFs, getN), sapply(dadaRs, getN), sapply(mergers, getN), rowSums(seqtab.nochim))
+
+colnames(track) <- c("input", "filtered", "denoisedF", "denoisedR", "merged", "nonchim")
+rownames(track) <- sample.names
+head(track)
+
+#Let's save this
+write.csv(track, file='SEV_read_Summary.csv')
+
+#assign taxonomy with IDTaxa.
+setwd('filtered')
+getwd()
+
+taxa <- assignTaxonomy(seqtab.nochim, "/Users/abigail/Documents/Projects/Sev_dryland_nemas/Seqs/18S_NemaBase.fasta", tryRC = TRUE)
+
+taxa.print <- taxa # Removing sequence rownames for display only
+rownames(taxa.print) <- NULL
+head(taxa.print)
+
+#load phyloseq
+library(phyloseq)
+
+#load metadata file
+dat<-read.csv(file.choose())
+#if doesn't load, open txt file, add blank last line
+dat
+
+#rownames between metadata and object must be the same!
+rownames(dat)
+rownames(dat)<-dat$SampleID
+rownames(dat)
+rownames(seqtab.nochim)
+setequal(rownames(seqtab.nochim),rownames(dat))
+#needs to say TRUE!!!!
+
+#make phyloseq object
+ps <- phyloseq(otu_table(seqtab.nochim, taxa_are_rows=FALSE), 
+               sample_data(dat), 
+               tax_table(taxa))
+
+#Replace save the DNA sequences
+#replace colnames of our table with 'ASV' to reduce clutter.
+dna <- Biostrings::DNAStringSet(taxa_names(ps))
+names(dna) <- taxa_names(ps)
+ps <- merge_phyloseq(ps, dna)
+taxa_names(ps) <- paste0("ASV", seq(ntaxa(ps)))
+
+#keep track of library size at the end.
+sample_data(ps)$libsize<-rowSums(otu_table(ps, taxa_are_rows = F))
+
+#save the file!
+#also environemnt
+saveRDS(ps, file = 'SEV_ASV_unfilt.RDS')
+save.image("/Users/abigail/Documents/Projects/Sev_dryland_nemas/Seqs/07-2025_SEV_environment.RData")
+
+################################################################################
+################################################################################
+#Sequence analysis
+
+################################################################################
+# OTU Clustering
+dna <- refseq(ps)
+aln <- DECIPHER::AlignSeqs(dna)
+d <- DECIPHER::DistanceMatrix(aln)
+
+# 99% similarity
+clusters <- DECIPHER::TreeLine(myDistMatrix=d, type='clusters', 
+                               method = "complete", cutoff = 0.01) # corresponds to 99% OTUs 
+
+psOTU99 <- merge_taxa_vec(ps, group = clusters$cluster, tax_adjust = 0)
+names(dna) <- taxa_names(psOTU99)
+psOTU99 <- merge_phyloseq(psOTU99, dna)
+taxa_names(psOTU99) <- paste0("OTU", seq(ntaxa(psOTU99)))
+otu_table(psOTU99)
+tax_table(psOTU99)
+psOTU99
+
+#remove the chloroplast, mitochondria
+pstrim<-subset_taxa(psOTU99)
+psnomit<-subset_taxa(pstrim, Family!='Mitochondria')
+#psnsing<-subset_taxa(psnomit, taxa_sums(psnomit)>1).  #Don't want to remove singletons yet?
+#psnsing
+otu_table()
+sort(rowSums(otu_table(psnomit)), decreasing = T)
+psOTU99<-psnomit
+
+saveRDS(psOTU99, file = 'SEV_OTU99.RDS') 
+
+#counts
+psSF <- subset_samples(psOTU99, Treatment == "SF" | Treatment == "SF-Fert")
+psSF<-subset_taxa(psSF, taxa_sums(psSF)>1) #OTU99 396 taxa by 16 taxonomic ranks
+psSF
+
+psLI <- subset_samples(psOTU99, Treatment == "LI" | Treatment == "LI-Fert")
+psLI<-subset_taxa(psLI, taxa_sums(psLI)>1) #OTU99 717 taxa by 16 taxonomic ranks
+psLI
+
+psA <- subset_samples(psOTU99, Treatment == "A" | Treatment == "A-Fert")
+psA<-subset_taxa(psA, taxa_sums(psA)>1) #OTU99 295 taxa by 16 taxonomic ranks
+psA
+
+psSF_Fert <- subset_samples(psOTU99, Treatment == "SF-Fert")
+psSF_Fert <- subset_taxa(psSF_Fert, taxa_sums(psSF_Fert)>1) #OTU99 104 taxa by 16 taxonomic ranks
+psSF_Fert
+
+psLI_Fert <- subset_samples(psOTU99, Treatment == "LI-Fert")
+psLI_Fert <- subset_taxa(psLI_Fert, taxa_sums(psLI_Fert)>1) #OTU99 410 taxa by 16 taxonomic ranks
+psLI_Fert
+
+# Diversity stats - NEED TO FINISH
+dat<-sample_data(psOTU99)
+OTU99_div<-as.data.frame(estimate_richness(psOTU99,measures = c("Observed","Shannon","InvSimpson","Chao1")))
+
+OTU99_div$Grouping<-"OTU99";OTU99_div$Sample<-row.names(OTU99_div)
+
+
+################################################################################
+# Taxonomy plots
+
+dats<-sample_data(psOTU99)
+dats
+
+taxtable<-tax_table(psOTU99)
+write.csv(taxtable,"SEV_taxtable_OTU99.csv")
+otutable<-otu_table(psOTU99)
+write.csv(otutable,"SEV_otutable_OTU99.csv")
+
+top176 <- names(sort(taxa_sums(psOTU99), decreasing=TRUE))[1:80]
+ps.top176 <- transform_sample_counts(psOTU99, function(OTU) OTU/sum(OTU))
+ps.top176 <- prune_taxa(top176, ps.top176)
+
+plot_bar(ps.top176, x="Sample", fill="NA..7") +
+  theme(axis.title.x = element_blank()) +
+  scale_y_continuous(name="Relative Abundance") +
+  ggtitle("18S OTUs (top 80)") +
+  geom_bar(aes(color=NA..7, fill=NA..7), stat="identity", position="stack") +
+  theme_classic()
+
+plot_bar(ps.top176, fill="NA..6",facet_grid=~NA..6) + 
+  theme_classic() + 
+  theme(axis.title.x = element_blank()) +
+  scale_y_continuous(name="Relative Abundance") +
+  ggtitle("18S Gene OTUs") +
+  geom_bar(aes(color=NA..6, fill=NA..6), stat="identity", position="stack") +
+  facet_wrap(~NA..6, labeller = labeller(groupwrap = label_wrap_gen(10)))
+#theme(legend.position="bottom")
+
+
+#################################################################################
+###AEB div stats and plots### Used Katilin's github https://github.com/WormsEtAl/Biotic-Factors-Shape-Nematode-Communities/blob/main/Statistic_analyses#L84
+
+####analysis following trimming, filtering, reads merged, chimeras removed, 99% clustered, taxonomy assigned using IDTaxa on DADA2 pipeline
+
+########calculate richness indexes
+richness_nem <- estimate_richness(psOTU99,measures=c("Observed","Shannon"))
+#warning message: The data you have provided does not have any singletons. This is highly suspicious. Results of richness estimates (for example) are probably unreliable, or wrong, if you have already trimmed low-abundance taxa from the data.
+###construct data frame for statistic test among Treatment
+order_richness_nem <- richness_nem[order(rownames(richness_nem)),]
+richness_stat_nem<- cbind(order_richness_nem, dat)
+
+##GLM for alpha metrics##
+#set treatment as a factor
+richness_stat_nem$Treatment=as.factor(richness_stat_nem$Treatment)
+#set sample date as a factor
+richness_stat_nem$SampleDate=as.factor(richness_stat_nem$SampleDate)
+
+
+
+
+########beta diversity
+count <- 5 #this is the chosen cutoff (1 per lake)
+Nem_sd_can_2 <- data.frame(nemotu[which(apply(nemotu, 1, function(x){mean(x)}) > count),],
+                           check.names=F)
+Nem_sd_can_czm <- cmultRepl(Nem_sd_can_2,  label=0, method="CZM")
+#Log-ratio transform the data
+#CLR
+Nem_sd_can_czm_clr <- clr(Nem_sd_can_czm)
+#Calculate Distances
+#CLR transformed data
+Nem_sd_can_czm_clr.dist <- vegdist(t(Nem_sd_can_czm_clr), method = "euclidean", diag = FALSE, upper = TRUE)
+
+
+
+##### taxonomy challenges summary #####
+#only october samples with good seqs
+otutable_oct_samples_only <- read_csv("Seqs/unzipped_reads/filtered/otutable_oct_samples_only.csv")
+summary(otutable_oct_samples_only)
+
+
+
+
+
+
+
+
